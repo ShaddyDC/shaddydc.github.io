@@ -14,6 +14,7 @@
           pkgs = import nixpkgs { inherit system; };
           buildInputs = with pkgs; [
             hugo
+            dart-sass
           ];
         in
         with pkgs;
