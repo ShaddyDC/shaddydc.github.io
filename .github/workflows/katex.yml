@@ -7,9 +7,10 @@ on:
     branches: [master]
     paths: [flake.lock, flake.nix]
 
+# Read-only by default. The PR's flake inputs run in `sync`, which has no write token;
+# `commit` has the write token and runs no nix and no script from the repo.
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   sync:
@@ -20,21 +21,94 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.head_ref }}
+          persist-credentials: false
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32
 
       - name: Sync KaTeX CSS
         run: nix develop -c python3 scripts/sync-katex-css.py
 
+      # Hand the result to the commit job. The paths' common parent is shaddy.dev/static,
+      # so the artifact holds css/katex/… and fonts/katex/….
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: katex-static
+          path: |
+            shaddy.dev/static/css/katex
+            shaddy.dev/static/fonts/katex
+          if-no-files-found: error
+          retention-days: 1
+
+  commit:
+    needs: sync
+    if: startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.head_ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: katex-static
+          path: ${{ runner.temp }}/katex-static
+
       - name: Commit changes
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.head_ref }}
+          SRC: ${{ runner.temp }}/katex-static
         run: |
-          git add shaddy.dev/static
+          set -euo pipefail
+          # The artifact comes from the job that ran the PR's nix inputs. Accept only the
+          # stylesheet and woff2 fonts with plain names, as regular files; anything else fails.
+          css_re='^css/katex/katex\.min\.css$'
+          font_re='^fonts/katex/[A-Za-z0-9_-]+\.woff2$'
+          count=0
+          while IFS= read -r -d '' entry; do
+            rel=${entry#"$SRC"/}
+            if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+              case "$rel" in css | css/katex | fonts | fonts/katex) continue ;; esac
+            elif [ -f "$entry" ] && [ ! -L "$entry" ]; then
+              if [[ $rel =~ $css_re || $rel =~ $font_re ]]; then
+                count=$((count + 1))
+                continue
+              fi
+            fi
+            echo "::error::Unexpected entry in the katex-static artifact: $(printf '%q' "$rel")"
+            exit 1
+          done < <(find "$SRC" -mindepth 1 -print0)
+          [ -f "$SRC/css/katex/katex.min.css" ] || { echo "::error::katex.min.css is missing from the artifact"; exit 1; }
+          [ "$count" -le 100 ] || { echo "::error::Too many files in the artifact ($count)"; exit 1; }
+
+          # Replace the two directories with the artifact's files (this also removes fonts
+          # that the new KaTeX no longer ships).
+          git rm -rq --ignore-unmatch -- shaddy.dev/static/css/katex shaddy.dev/static/fonts/katex
+          rm -rf shaddy.dev/static/css/katex shaddy.dev/static/fonts/katex
+          mkdir -p shaddy.dev/static/css/katex shaddy.dev/static/fonts/katex
+          cp "$SRC/css/katex/katex.min.css" shaddy.dev/static/css/katex/
+          find "$SRC/fonts/katex" -maxdepth 1 -type f -name '*.woff2' -exec cp {} shaddy.dev/static/fonts/katex/ \;
+          git add -- shaddy.dev/static/css/katex shaddy.dev/static/fonts/katex
           git diff --cached --quiet && exit 0
+
+          # Second check, on what is actually staged.
+          staged_re='^shaddy\.dev/static/(css/katex/katex\.min\.css|fonts/katex/[A-Za-z0-9_-]+\.woff2)$'
+          staged=$(git diff --cached --name-only)
+          if grep -Evq "$staged_re" <<<"$staged"; then
+            echo "::error::Staged files outside the KaTeX stylesheet and fonts"
+            exit 1
+          fi
+          modes=$(git diff --cached --diff-filter=AM --raw)
+          if [ -n "$modes" ] && grep -Evq '^:[0-9]{6} 100644 ' <<<"$modes"; then
+            echo "::error::Staged file with an unexpected mode"
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "layout: Sync KaTeX CSS with Hugo"
-          git push
+          git push origin "HEAD:refs/heads/$BRANCH"
           # Pushes with the workflow token don't trigger workflows, so build the new commit explicitly
           gh workflow run main.yml --ref "$BRANCH"
